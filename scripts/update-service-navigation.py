@@ -29,6 +29,7 @@ SERVICE_UI = {
     "ubuntu-postgresql": ("Ubuntu · PostgreSQL", "在 PostgreSQL 客户端中以远端 Ubuntu 地址和映射端口建立 TCP 连接；导航不提供连接凭据。", "应用", "tcp", ""),
     "sub2api": ("使用 Sub2API", "打开 Sub2API 控制台，管理账号与 API 服务。", "应用", "http", "/"),
     "chromium-web": ("Chromium · 远程浏览器", "在 Mac 浏览器中操作远端 Ubuntu 的 Chromium，使用原有账号登录。", "应用", "https", "/"),
+    "wechat-selkies": ("微信远程桌面", "", "应用", "https", "/"),
     "streamdesk-srs-api": ("StreamDesk V2 · SRS API", "主后端使用的独立 SRS 管理接口，需管理鉴权，不是前端控制台。", "应用", "http", "/api/v1/versions"),
     "streamdesk-srs-hls": ("StreamDesk V2 · HLS 源站", "主后端授权代理使用的内网 HLS 源站；普通观看应从 StreamDesk 页面进入。", "应用", "http", "/"),
     "streamdesk-srs-rtmp": ("StreamDesk V2 · SRS RTMP", "OBS 使用的 RTMP TCP 地址，通过 P2P 到远端 Ubuntu 的 SRS；推流地址和密钥从 StreamDesk 获取。", "应用", "tcp", ""),
@@ -443,6 +444,36 @@ def _read_remote_secret(config, script, label):
     return {"username": value["username"], "password": value["password"]}
 
 
+def read_wechat_selkies_login(config, target):
+    target_host, target_port = target.rsplit(":", 1)
+    target_host = json.dumps(target_host)
+    target_port = json.dumps(target_port)
+    script = f'''import json, subprocess
+from pathlib import Path
+compose = Path.home() / "app/docker-deployments/wechat-selkies/compose.yaml"
+container = json.loads(subprocess.check_output(["docker", "inspect", "wechat-selkies"], text=True))[0]
+if not container.get("State", {{}}).get("Running"):
+    raise SystemExit("wechat-selkies container is not running")
+labels = container.get("Config", {{}}).get("Labels") or {{}}
+compose_files = [value.strip() for value in labels.get("com.docker.compose.project.config_files", "").split(",")]
+if str(compose) not in compose_files:
+    raise SystemExit("running container is not owned by the verified compose file")
+bindings = container.get("HostConfig", {{}}).get("PortBindings") or {{}}
+if not any(
+    str(binding.get("HostIp")) == {target_host} and str(binding.get("HostPort")) == {target_port}
+    for binding in bindings.get("3001/tcp", []) if isinstance(binding, dict)
+):
+    raise SystemExit("wechat-selkies container does not publish the verified navigation target")
+env = dict(item.split("=", 1) for item in container.get("Config", {{}}).get("Env", []) if "=" in item)
+username = env.get("CUSTOM_USER")
+password = env.get("PASSWORD")
+if not username or not password:
+    raise SystemExit("wechat-selkies Basic Auth configuration is unavailable")
+print(json.dumps({{"username": username, "password": password}}))
+'''
+    return _read_remote_secret(config, script, "WeChat Selkies login lookup")
+
+
 def atomic_write(path, text, private=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -471,6 +502,7 @@ def write_private_navigation(config, html, data, *, force=False):
         "chromium": private_root / "show-chromium-login",
         "dsh": private_root / "show-dsh-login",
         "rustfs": private_root / "show-rustfs-login",
+        "wechat_selkies": private_root / "show-wechat-selkies-login",
     }
     credentials_enabled = config["platform"] == "macos" and config.get("remote") is not None
     active_markers = markers if credentials_enabled else {}
@@ -505,6 +537,15 @@ if not username or not password:
 print(json.dumps({"username": username, "password": password}))
 '''
         by_id["rustfs-console"]["login"] = _read_remote_secret(config, script, "RustFS login lookup")
+    if active_markers.get("wechat_selkies", Path()).is_file() and "wechat-selkies" in by_id:
+        service = next((
+            item for item in private["services"]
+            if item.get("serviceId") == "wechat-selkies"
+            and item.get("remoteConfigVerified") is True
+            and item.get("targetVerified") is True
+        ), None)
+        if service:
+            service["login"] = read_wechat_selkies_login(config, service["target"])
     if active_markers.get("dsh", Path()).is_file() and "dsh" in by_id:
         service = by_id["dsh"]
         url = urlsplit(service["url"])

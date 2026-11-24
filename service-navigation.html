@@ -968,7 +968,7 @@ function mappingRoute(s){
  box.setAttribute('aria-label',s.remote?remoteLabel+' '+s.target+' 经 P2P 转发到 '+localName()+' '+s.listen:'本机直接访问 '+s.listen);box.append(line);return box;
 }
 function loginHelp(card,s){
- const name={'chromium-web':'Chromium','rustfs-console':'RustFS'}[s.serviceId];
+ const name={'chromium-web':'Chromium','rustfs-console':'RustFS','wechat-selkies':'微信远程桌面'}[s.serviceId];
  if(!name||!s.login)return;
  const box=el('div','login-help');box.append(el('strong','login-heading',name+' 登录信息'));
  for(const [label,key] of [['账号','username'],['密码','password']]){
@@ -988,7 +988,7 @@ function serviceCard(s){
  heading.append(identity,actions);card.append(heading,mappingRoute(s));
  const bottom=el('div','entry-bottom');bottom.dataset.entryBottom='true';card.append(bottom);
  const extra=el('details','service-extra');extra.append(el('summary','',node?'节点详情与管理令牌':s.login?'服务详情与登录信息':'服务详情'));
- extra.append(el('p','service-description',displayDescription(s)));
+ const description=displayDescription(s);if(description)extra.append(el('p','service-description',description));
  const pending=s.targetVerified===false&&!(s.targetSource==='user-confirmed'&&s.authorizedDirectoryVerified);
  const meta=el('p','service-meta');meta.append(document.createTextNode((s.remote?(s.enabled?(s.autoStart?'已启用 · 随节点启动':'已启用 · 手动启动'):'已停用'):'本机直接访问')+(pending?' · 远端配置待核对':'')+' · 服务 ID：'),el('code','',s.serviceId||s.id));extra.append(meta);
  if(s.peerNodeId){const peer=el('p','service-meta');peer.append(document.createTextNode('节点 ID：'),el('code','',s.peerNodeId));extra.append(peer)}
