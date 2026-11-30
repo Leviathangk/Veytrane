@@ -500,6 +500,21 @@ pub async fn establish(identity: &Identity, config: &DirectConfig) -> Result<Dir
 /// One family may fail without disabling the other. Fixed ports are bound once
 /// per family; ephemeral ports are independently advertised with their real value.
 pub async fn prepare_desktop_network(config: &DesktopNetworkConfig) -> Result<DesktopNetwork> {
+    prepare_network(config, None).await
+}
+
+#[cfg(feature = "node-runtime")]
+pub(crate) async fn prepare_peer_recovery_network(
+    config: &DesktopNetworkConfig,
+    peer: NodeId,
+) -> Result<DesktopNetwork> {
+    prepare_network(config, Some(peer)).await
+}
+
+async fn prepare_network(
+    config: &DesktopNetworkConfig,
+    log_peer: Option<NodeId>,
+) -> Result<DesktopNetwork> {
     if let Some(spec) = &config.relay_server {
         crate::relay::client::validate_server_spec(spec)?;
     }
@@ -509,7 +524,7 @@ pub async fn prepare_desktop_network(config: &DesktopNetworkConfig) -> Result<De
             continue;
         }
         let config = config.clone();
-        tasks.spawn(async move { (family, prepare_path(family, &config).await) });
+        tasks.spawn(async move { (family, prepare_path(family, &config, log_peer).await) });
     }
     let mut paths = Vec::new();
     let mut diagnostics = Vec::new();
@@ -576,11 +591,32 @@ fn bound_candidates(candidates: &mut Vec<Candidate>) {
     *candidates = selected;
 }
 
-async fn prepare_path(family: AddressFamily, config: &DesktopNetworkConfig) -> Result<NetworkPath> {
+async fn prepare_path(
+    family: AddressFamily,
+    config: &DesktopNetworkConfig,
+    _log_peer: Option<NodeId>,
+) -> Result<NetworkPath> {
+    #[cfg(feature = "node-runtime")]
+    use crate::transport::live_log::{Level, record};
+
     let socket = UdpSocket::from_std(family::bind_udp(family.wildcard(config.local_port))?)?;
     let local_addr = socket.local_addr()?;
+    #[cfg(feature = "node-runtime")]
+    record(
+        _log_peer,
+        None,
+        Level::Info,
+        format_args!("{family} UDP 已绑定 {local_addr}"),
+    );
     let (public_addr, mapping, mapping_probe) = if family == AddressFamily::Ipv4 {
-        let report = probe_public_addr(&socket, &config.stun_servers, config.stun_timeout).await?;
+        let report = probe_public_addr(
+            &socket,
+            &config.stun_servers,
+            config.stun_timeout,
+            local_addr,
+            _log_peer,
+        )
+        .await?;
         let addr = report
             .as_ref()
             .and_then(|r| r.observations.first())
@@ -600,6 +636,13 @@ async fn prepare_path(family: AddressFamily, config: &DesktopNetworkConfig) -> R
                     match query_binding_with(&socket, server, config.stun_timeout).await {
                         Ok(result) => {
                             observation = Some(result.mapped_addr);
+                            #[cfg(feature = "node-runtime")]
+                            record(
+                                _log_peer,
+                                None,
+                                Level::Info,
+                                format_args!("STUN 观测到 {local_addr} → {}", result.mapped_addr),
+                            );
                             break;
                         }
                         Err(error) => {
@@ -614,6 +657,15 @@ async fn prepare_path(family: AddressFamily, config: &DesktopNetworkConfig) -> R
         }
         (observation, None, None)
     };
+    #[cfg(feature = "node-runtime")]
+    if public_addr.is_none() && !config.stun_servers.is_empty() {
+        record(
+            _log_peer,
+            None,
+            Level::Info,
+            format_args!("STUN 未返回 {local_addr} 的公网映射"),
+        );
+    }
     let mut candidates = if config.advertise_only {
         config
             .advertise
@@ -691,6 +743,8 @@ async fn probe_public_addr(
     socket: &UdpSocket,
     stun_servers: &[String],
     stun_timeout: Duration,
+    _local_addr: SocketAddr,
+    _log_peer: Option<NodeId>,
 ) -> Result<Option<MappingProbe>> {
     if stun_servers.is_empty() {
         info!("没有配置 STUN 服务器，跳过公网探测");
@@ -712,6 +766,13 @@ async fn probe_public_addr(
         match probe_rfc5780(socket, server, stun_timeout).await {
             Ok(probe) => {
                 for observation in &probe.observations {
+                    #[cfg(feature = "node-runtime")]
+                    crate::transport::live_log::record(
+                        _log_peer,
+                        None,
+                        crate::transport::live_log::Level::Info,
+                        format_args!("STUN 观测到 {_local_addr} → {}", observation.mapped_addr),
+                    );
                     info!(
                         server = %observation.server,
                         mapped = %observation.mapped_addr,

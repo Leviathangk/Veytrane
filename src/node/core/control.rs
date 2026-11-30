@@ -175,6 +175,7 @@ impl ControlState {
 
     pub(crate) fn observe(&self, event: &SessionEvent, negotiated_capabilities: Option<u64>) {
         use crate::node::core::network_state::{NetworkLifecycle as N, PeerLifecycle as P};
+        use crate::transport::live_log::{Level, record};
         let Ok(mut state) = self.snapshot.lock() else {
             return;
         };
@@ -194,6 +195,16 @@ impl ControlState {
                     _ => None,
                 };
                 if let Some(phase) = phase {
+                    if state.signal != phase {
+                        let (level, message) = match phase {
+                            "online" => (Level::Info, "信令已上线"),
+                            "connecting" => (Level::Info, "正在连接信令"),
+                            "reconnecting" => (Level::Warn, "信令已断开，等待重连"),
+                            "failed" => (Level::Error, "信令连接失败"),
+                            _ => (Level::Info, "信令未启用"),
+                        };
+                        record(None, None, level, format_args!("{message}"));
+                    }
                     state.signal = phase.into();
                     NodeEvent::Signal {
                         phase: phase.into(),
@@ -207,6 +218,7 @@ impl ControlState {
                 generation,
                 state: lifecycle,
             } => {
+                let node_id = *peer;
                 let id = peer.to_hex();
                 if state
                     .peers
@@ -266,6 +278,41 @@ impl ControlState {
                     }
                     peer.outbound_password = auth.outbound.password;
                     peer.outbound_trusted = auth.outbound.trusted_device;
+                }
+                if state.peers.get(&id).is_none_or(|previous| {
+                    previous.generation != peer.generation
+                        || previous.phase != peer.phase
+                        || previous.inbound_trusted != peer.inbound_trusted
+                        || previous.outbound_trusted != peer.outbound_trusted
+                        || previous.inbound_password != peer.inbound_password
+                        || previous.outbound_password != peer.outbound_password
+                }) {
+                    let (level, description) = match lifecycle {
+                        P::PeerPending => (Level::Info, "等待信令匹配"),
+                        P::Punching => (Level::Info, "开始 UDP 打洞"),
+                        P::Authenticating => (Level::Info, "尝试建立已验证身份的传输路径"),
+                        P::Negotiating => (Level::Info, "开始能力协商"),
+                        P::RemoteAuthPending => (Level::Info, "等待双向授权"),
+                        P::Connected(_) => (Level::Info, "已连接"),
+                        P::Disconnected => (Level::Warn, "节点已断开"),
+                        P::Failed(reason) if reason.contains("all incoming paths timed out") => {
+                            (Level::Error, "入站传输路径全部超时")
+                        }
+                        P::Failed(reason) if reason.contains("打洞超时") => {
+                            (Level::Error, "UDP 打洞超时")
+                        }
+                        P::Failed(_) => (Level::Error, "节点连接失败"),
+                    };
+                    record(
+                        Some(node_id),
+                        Some(*generation),
+                        level,
+                        format_args!(
+                            "{description} · 入站授权{} · 出站授权{}",
+                            authorization_label(peer.inbound_trusted, peer.inbound_password),
+                            authorization_label(peer.outbound_trusted, peer.outbound_password),
+                        ),
+                    );
                 }
                 state.peers.insert(id, peer.clone());
                 NodeEvent::Peer { snapshot: peer }
@@ -334,6 +381,15 @@ impl ControlState {
             .map_err(|_| Error::Protocol("节点快照锁不可用".into()))?;
         let receiver = self.events.subscribe();
         Ok((snapshot.clone(), receiver))
+    }
+}
+
+fn authorization_label(trusted: bool, password: bool) -> &'static str {
+    match (trusted, password) {
+        (true, true) => "：信任＋口令",
+        (true, false) => "：信任",
+        (false, true) => "：口令",
+        (false, false) => "未确认",
     }
 }
 

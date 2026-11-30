@@ -23,12 +23,14 @@ use crate::nat::punch::{PunchConfig, PunchToken};
 use crate::net::race::{ConnectionGuard, PreparedTransport};
 use crate::net::{
     AddressFamily, DesktopNetwork, DesktopNetworkConfig, NetworkPath, prepare_desktop_network,
+    prepare_peer_recovery_network,
 };
 #[cfg(feature = "node-runtime")]
 use crate::transport::diagnostic as udp_diag;
 #[cfg(all(test, feature = "node"))]
 use crate::transport::handshake::handshake_initiator;
 use crate::transport::handshake::handshake_responder;
+use crate::transport::live_log::{Level as LogLevel, record as record_log};
 #[cfg(all(test, feature = "node"))]
 use crate::transport::quic::connect as quic_connect;
 use crate::transport::quic::{
@@ -3039,10 +3041,16 @@ async fn run_session<B>(
                 let test_network = config.test_prepared_networks.take();
                 #[cfg(not(test))]
                 let test_network = Option::<DesktopNetwork>::None;
+                record_log(
+                    Some(peer),
+                    None,
+                    LogLevel::Warn,
+                    format_args!("连续路径失败，准备独立恢复端点"),
+                );
                 session_tasks.spawn(async move {
                     let result = match test_network {
                         Some(prepared) => Ok(prepared),
-                        None => prepare_desktop_network(&preparation).await,
+                        None => prepare_peer_recovery_network(&preparation, peer).await,
                     };
                     let _ = rotation_inputs
                         .send(SessionInput::RotationPrepared {
@@ -3784,6 +3792,12 @@ async fn run_session<B>(
                                 direct_dialing.remove(&node_id);
                                 deferred_candidates.remove(&node_id);
                                 peers.transition(node_id, generation, PeerLifecycle::Disconnected);
+                                record_log(
+                                    Some(node_id),
+                                    Some(generation),
+                                    LogLevel::Info,
+                                    format_args!("收到更新的信令候选，切换到新配对"),
+                                );
                                 let _ = events
                                     .send(SessionEvent::Diagnostic(
                                         "收到更新的认证候选；旧尝试仍在打洞，已切换新令牌".into(),
@@ -4603,7 +4617,7 @@ async fn run_session<B>(
                             if let Some(network) = test_network {
                                 return Ok(network);
                             }
-                            prepare_desktop_network(&config).await
+                            prepare_peer_recovery_network(&config, peer).await
                         });
                     };
                     // Fixed advertisements can still probe and use their socket with
@@ -5276,9 +5290,24 @@ async fn request_peer_lookup(
 ) -> Result<()> {
     match recovery.get(&peer) {
         Some(entry) if !entry.network.local_candidates.is_empty() => {
-            client
-                .request_recovery_lookup(peer, &entry.network.local_candidates)
-                .await
+            let candidates = &entry.network.local_candidates;
+            let result = client.request_recovery_lookup(peer, candidates).await;
+            if result.is_ok() {
+                let addresses = candidates
+                    .iter()
+                    .map(|candidate| candidate.addr)
+                    .collect::<Vec<_>>();
+                record_log(
+                    Some(peer),
+                    None,
+                    LogLevel::Info,
+                    format_args!(
+                        "恢复候选已交给信令发送队列 · 路径 #{} · {addresses:?}",
+                        entry.route
+                    ),
+                );
+            }
+            result
         }
         _ => client.request_lookup(peer).await,
     }
@@ -5609,6 +5638,7 @@ fn start_signal_connect(
     let signal_tls = target.1.cloned();
     let candidates = candidates.to_vec();
     *task = Some(tasks.spawn(async move {
+        let candidate_count = candidates.len();
         let result = SignalingClient::connect_desktop_with_tls(
             &signal_server,
             &identity,
@@ -5617,6 +5647,14 @@ fn start_signal_connect(
         )
         .await
         .map(Box::new);
+        if result.is_ok() {
+            record_log(
+                None,
+                None,
+                LogLevel::Info,
+                format_args!("信令初始登记成功 · {candidate_count} 个候选"),
+            );
+        }
         let _ = inputs
             .send(SessionInput::SignalConnected { generation, result })
             .await;
@@ -6193,6 +6231,11 @@ async fn race_peer_paths_observed(
         for (path_route, path, candidates, mut receiver) in routes {
             let identity = identity.clone();
             let path_local = path.local_addr;
+            let probe_log = PunchLog {
+                peer,
+                generation,
+                local: path_local,
+            };
             let path_progress = progress.clone();
             tasks.spawn(async move {
                 if has_v6 && path.family == AddressFamily::Ipv4 {
@@ -6208,6 +6251,7 @@ async fn race_peer_paths_observed(
                             &token,
                             punch,
                             path_progress.as_ref(),
+                            probe_log,
                         ),
                     )
                     .await
@@ -6223,6 +6267,7 @@ async fn race_peer_paths_observed(
                         &token,
                         punch,
                         path_progress.as_ref(),
+                        probe_log,
                     )
                     .await?
                 };
@@ -6315,6 +6360,11 @@ async fn race_peer_paths_observed(
     let mut probes = JoinSet::new();
     for (_, path, candidates, mut receiver) in routes {
         let progress = progress.clone();
+        let probe_log = PunchLog {
+            peer,
+            generation,
+            local: path.local_addr,
+        };
         probes.spawn(async move {
             let _ = punch_candidates(
                 &path.punch_socket,
@@ -6323,6 +6373,7 @@ async fn race_peer_paths_observed(
                 &token,
                 punch,
                 progress.as_ref(),
+                probe_log,
             )
             .await;
             // Retain the token/source route even after a successful probe; Quinn's
@@ -6458,6 +6509,24 @@ async fn finish_routed_prepared(
     Ok((route, guard))
 }
 
+#[derive(Clone, Copy)]
+struct PunchLog {
+    peer: NodeId,
+    generation: u64,
+    local: SocketAddr,
+}
+
+impl PunchLog {
+    fn record(self, level: LogLevel, message: std::fmt::Arguments<'_>) {
+        record_log(
+            Some(self.peer),
+            Some(self.generation),
+            level,
+            format_args!("UDP {} · {message}", self.local),
+        );
+    }
+}
+
 async fn punch_candidates(
     socket: &crate::transport::quic::PunchSocketHandle,
     events: &mut crate::transport::quic::PunchProbeReceiver,
@@ -6465,18 +6534,32 @@ async fn punch_candidates(
     token: &PunchToken,
     config: PunchConfig,
     progress: Option<&AttemptProgress>,
+    log: PunchLog,
 ) -> Result<SocketAddr> {
     if candidates.len() > MAX_CANDIDATES {
         return Err(Error::Transport("对端候选地址超过桌面连接上限".into()));
     }
+    let mut recorded_send = false;
     for attempt in 0..config.attempts {
         for candidate in candidates {
-            if let Err(error) = socket.send_probe_to(token, *candidate).await {
-                debug!(%candidate, %error, attempt, "发送桌面打洞探测包失败");
+            match socket.send_probe_to(token, *candidate).await {
+                Ok(()) if !recorded_send => {
+                    recorded_send = true;
+                    log.record(
+                        LogLevel::Info,
+                        format_args!("已发出首个打洞探测 → {candidate}"),
+                    );
+                }
+                Ok(()) => {}
+                Err(error) => debug!(%candidate, %error, attempt, "发送桌面打洞探测包失败"),
             }
         }
         match time::timeout(config.interval, events.recv()).await {
             Ok(Some(source)) => {
+                log.record(
+                    LogLevel::Info,
+                    format_args!("收到令牌匹配的打洞探测 ← {source}"),
+                );
                 if progress.is_some_and(|progress| !progress.receive_punch()) {
                     return Err(Error::Transport(
                         "peer attempt superseded during punching".into(),
@@ -6484,13 +6567,28 @@ async fn punch_candidates(
                 }
                 // The first outbound probe may predate the remote token registration.
                 // Reply to the validated actual source before stopping our probe loop.
-                socket.send_probe_to(token, source).await?;
+                match socket.send_probe_to(token, source).await {
+                    Ok(()) => log.record(LogLevel::Info, format_args!("已发送打洞回包 → {source}")),
+                    Err(error) => {
+                        log.record(
+                            LogLevel::Warn,
+                            format_args!("打洞回包发送失败 → {source} · {:?}", error.kind()),
+                        );
+                        return Err(error.into());
+                    }
+                }
                 return Ok(source);
             }
             Ok(None) => return Err(Error::Transport("打洞令牌接收器已关闭".into())),
             Err(_) => {}
         }
     }
+    let message = if recorded_send {
+        "打洞超时，未收到令牌匹配的探测"
+    } else {
+        "打洞超时，无成功发送的探测，也未收到令牌匹配的探测"
+    };
+    log.record(LogLevel::Warn, format_args!("{message}"));
     Err(Error::Transport(format!(
         "打洞超时：未收到带正确令牌的探测回应（{} 个候选）",
         candidates.len()

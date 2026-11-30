@@ -297,6 +297,7 @@ async fn api(
     let mut manager = state.manager.lock().await;
     let value = match action.as_str() {
         "state" => manager.state(body["refreshRemote"] == true).await,
+        "logs" => manager.connection_logs(&body).await,
         "catalog" => manager.catalog(body["peer"].as_str().unwrap_or("")).await,
         "preview" => manager.preview(&body).await,
         "diagnose" => manager.diagnose(body["rule"].as_str().unwrap_or("")).await,
@@ -337,6 +338,17 @@ mod tests {
                     "status" => Ok(
                         json!({"core_running":true,"epoch":"fixture","node":{"node_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peers":{}},"forwards":{"rules":[]}}),
                     ),
+                    "connection_logs" => {
+                        assert_eq!(
+                            command,
+                            json!({"method":"connection_logs","epoch":null,"after":0})
+                        );
+                        Ok(
+                            json!({"epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cursor":4,"gap":false,
+                            "entries":[{"id":4,"timestampMs":1795771841506u64,"peer":null,"generation":null,
+                            "level":"info","message":"信令已上线"}]}),
+                        )
+                    }
                     _ => panic!("HTTP read-only test attempted a mutation"),
                 }
             })
@@ -502,6 +514,40 @@ mod tests {
         assert_eq!(data["result"]["revision"], 7);
         assert_eq!(data["result"]["host"]["name"], "Fixture");
         assert_eq!(data["result"]["agent"]["running"], true);
+    }
+
+    #[tokio::test]
+    async fn navigation_logs_require_local_auth_and_forward_only_the_log_query() {
+        let (_fixture, app) = fixture();
+        for (token, body, expected) in [
+            ("invalid", "{}", StatusCode::FORBIDDEN),
+            (
+                "fixture-secret",
+                r#"{"epoch":"wrong","after":4}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            ("fixture-secret", "{}", StatusCode::OK),
+        ] {
+            let req = request(Method::POST, "/api/navigation/logs")
+                .header("x-navigation-client", "1")
+                .header("origin", "http://127.0.0.1:3001")
+                .header("x-navigation-token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app
+                .clone()
+                .oneshot(connect(req, "127.0.0.1:1"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                let value: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(value["result"]["cursor"], 4);
+                assert_eq!(value["result"]["entries"][0]["message"], "信令已上线");
+            }
+        }
     }
 
     #[tokio::test]

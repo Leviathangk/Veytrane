@@ -79,6 +79,11 @@ pub enum Command {
         epoch: String,
         after: u64,
     },
+    ConnectionLogs {
+        epoch: Option<String>,
+        #[serde(default)]
+        after: u64,
+    },
     Services {
         peer: String,
     },
@@ -143,6 +148,7 @@ impl Command {
                 | Self::Config
                 | Self::Tasks { .. }
                 | Self::Events { .. }
+                | Self::ConnectionLogs { .. }
                 | Self::Services { .. }
         ) || matches!(self, Self::File(request) if request.method() == "task_location")
     }

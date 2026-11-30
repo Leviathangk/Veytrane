@@ -102,6 +102,19 @@ body,.top,.node-status-list,.grid,.node-grid .card,.activity-panel,.menu-panel,.
 .editor-direction-lock{display:flex;align-items:center;gap:6px;color:var(--text-muted);font-size:12px;line-height:1.6;margin-top:5px}.editor-direction-lock svg{width:12px;height:12px;color:var(--accent)}#mapping-peer:disabled{opacity:1;color:var(--text-body);-webkit-text-fill-color:var(--text-body)}
 @media(max-width:960px){.workspace-heading{align-items:flex-start}.peer-navigation{gap:12px}}
 @media(max-width:680px){.overview-scope{width:100%;margin:0 0 2px;padding:0;border-right:0}.management-head{flex-direction:column}.management-head .management-actions{width:100%;justify-content:flex-start;gap:8px 12px}.management-head #manage-refresh{min-height:44px}.workspace-heading{flex-direction:column;gap:10px}.peer-navigation{align-items:stretch;flex-direction:column;gap:8px}.workspace-create{align-self:stretch;width:100%;margin:0 0 2px}.peer-tabs{padding-bottom:3px}.peer-tabs .tab{min-height:44px}.connection-message,.result-status{margin-bottom:12px}#connection-workspace .toolbar{margin-top:10px}#mapping-editor{margin-top:12px}}
+.node-log-button{color:var(--accent-ink)}
+.live-log-panel.activity-body{max-height:none;overflow:visible}
+.live-log-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 0 8px}
+.live-log-tools select,.live-log-tools input{min-height:34px;border:1px solid var(--input-border);border-radius:6px;background:var(--surface);color:var(--text-body);padding:4px 9px;font:inherit}
+.live-log-tools input{flex:1 1 11rem;min-width:0}
+.live-log-status{display:block;margin:0 0 8px;color:var(--text-muted);font-size:12px}
+.live-log-status:empty{display:none}
+.live-log-output{box-sizing:border-box;max-height:23rem;min-height:5rem;overflow:auto;overscroll-behavior:contain;scrollbar-color:var(--border-strong) transparent;background:var(--surface-code);color:var(--text-body);border:1px solid var(--border);border-radius:8px;padding:8px 12px;margin:0 0 8px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace}
+.live-log-entry{display:block}
+.live-log-entry+.live-log-entry{border-top:1px solid var(--border);margin-top:2px;padding-top:2px}
+.live-log-entry time{color:var(--text-muted)}
+.live-log-warn{color:var(--warning)}
+.live-log-error{color:var(--danger)}
 </style>
 </head>
 <body>
@@ -113,7 +126,26 @@ body,.top,.node-status-list,.grid,.node-grid .card,.activity-panel,.menu-panel,.
  <div class="management-head"><h2 id="management-title">节点连接</h2><div class="management-actions"><time class="manage-checked" id="manage-checked"></time><label class="monitor-toggle" title="每10秒更新；切换页面或窗口后关闭"><input type="checkbox" id="manage-monitor" disabled><span class="monitor-switch" aria-hidden="true"></span><span>实时状态</span></label><button id="manage-refresh" class="button subtle" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 8a7 7 0 0 1 12-2l2 2M4 16l2 2a7 7 0 0 0 12-2"/></svg>刷新状态</button><details class="popover" id="management-tools"><summary>管理选项<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></summary><div class="menu-panel"><button id="manage-connect">连接管理台</button><button id="manage-remote" disabled>核对两端配置</button><button id="manage-restart" class="danger" disabled>重启本机节点…</button><p class="menu-note">实时状态默认关闭。重启本机节点会短暂中断全部转发。</p></div></details></div></div>
  <div class="node-status-list" id="manage-nodes"><div class="node-signal"><div class="node-info"><strong>正在读取节点状态</strong><div class="node-state">连接本机管理后端…</div></div></div></div>
  <div class="management-foot"><div class="connection-meta"><span class="dot"></span><span id="manage-connection">正在连接管理台…</span></div><button class="activity-toggle" id="manage-activity-toggle" aria-expanded="false" aria-controls="manage-activity">活动与诊断<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button></div>
- <div id="manage-activity" class="activity-panel" hidden><div class="activity-tabs" role="tablist" aria-label="活动与诊断"><button id="activity-history-tab" role="tab" aria-selected="true" aria-controls="activity-history-panel">操作记录</button><button id="activity-diagnostics-tab" role="tab" aria-selected="false" aria-controls="activity-diagnostics-panel" tabindex="-1">节点诊断</button></div><div id="activity-history-panel" class="activity-body" role="tabpanel" aria-labelledby="activity-history-tab"><ol class="operation-history" id="manage-history"></ol></div><div id="activity-diagnostics-panel" class="activity-body" role="tabpanel" aria-labelledby="activity-diagnostics-tab" hidden><pre class="diagnostics" id="manage-diagnostics"></pre></div></div>
+ <div id="manage-activity" class="activity-panel" hidden>
+  <div class="activity-tabs" role="tablist" aria-label="活动与诊断">
+   <button id="activity-history-tab" role="tab" aria-selected="true" aria-controls="activity-history-panel">操作记录</button>
+   <button id="activity-diagnostics-tab" role="tab" aria-selected="false" aria-controls="activity-diagnostics-panel" tabindex="-1">节点诊断</button>
+   <button id="activity-logs-tab" role="tab" aria-selected="false" aria-controls="activity-logs-panel" tabindex="-1">实时日志</button>
+  </div>
+  <div id="activity-history-panel" class="activity-body" role="tabpanel" aria-labelledby="activity-history-tab"><ol class="operation-history" id="manage-history"></ol></div>
+  <div id="activity-diagnostics-panel" class="activity-body" role="tabpanel" aria-labelledby="activity-diagnostics-tab" hidden><pre class="diagnostics" id="manage-diagnostics"></pre></div>
+  <div id="activity-logs-panel" class="activity-body live-log-panel" role="tabpanel" aria-labelledby="activity-logs-tab" hidden>
+   <div class="live-log-tools">
+    <select id="live-log-peer" aria-label="日志设备"><option value="">全部节点</option></select>
+    <input id="live-log-search" type="search" aria-label="搜索日志" placeholder="搜索日志">
+    <button id="live-log-pause" type="button" class="button subtle">暂停</button>
+    <button id="live-log-copy" type="button" class="button subtle" disabled>复制</button>
+    <span class="live-log-status">UTC+8</span>
+   </div>
+   <span class="live-log-status" id="live-log-status" role="status"></span>
+   <pre class="live-log-output" id="live-log-output" tabindex="0" aria-label="节点日志，时间为 UTC+8"></pre>
+  </div>
+ </div>
  <p class="manage-message" id="manage-message" role="status" aria-live="polite"></p><button id="manage-resolved" hidden>已核对状态，继续操作</button>
  <div id="global-confirmation-slot"><div class="preview-box confirmation" id="manage-confirmation" hidden role="region" aria-labelledby="manage-confirm-title"><strong id="manage-confirm-title"></strong><p id="manage-confirm-text"></p><div class="management-actions"><button id="manage-confirm-run" class="danger">确认操作</button><button id="manage-confirm-cancel">取消</button></div></div></div>
 </section>
@@ -1242,15 +1274,17 @@ function updateControls(){
  updatePeerLockState();
  document.body.classList.toggle('management-busy',busy);
 }
-async function request(route,body={},mutation=false){
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),90000);
+async function request(route,body={},mutation=false,options={}){
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),options.timeout??90000);
+ const abort=()=>controller.abort();
+ if(options.signal?.aborted)abort();else options.signal?.addEventListener('abort',abort,{once:true});
  try{
   const response=await fetch('/api/navigation/'+route,{method:'POST',headers:{'Content-Type':'application/json','X-Navigation-Client':'1','X-Navigation-Token':session||''},body:JSON.stringify(body),signal:controller.signal});
   let value;try{value=await response.json()}catch{const e=new Error('管理网关响应异常，请刷新状态确认。');e.uncertain=mutation;throw e}
   if(value.error){const e=new Error(value.error.message);Object.assign(e,value.error);if(e.code==='forbidden'){session=null;stopMonitor()}throw e}
   if(!response.ok)throw new Error('管理请求失败：HTTP '+response.status);
   return value.result;
- }catch(e){if(mutation&&!e.code)e.uncertain=true;if(e.name==='AbortError')e.message='管理请求超时，请刷新状态确认结果。';throw e}finally{clearTimeout(timer)}
+ }catch(e){if(mutation&&!e.code)e.uncertain=true;if(e.name==='AbortError')e.message='管理请求超时，请刷新状态确认结果。';throw e}finally{clearTimeout(timer);options.signal?.removeEventListener('abort',abort)}
 }
 async function perform(fn,scope='global'){
  if(busy)return;busy=true;updateControls();
@@ -1268,9 +1302,10 @@ function renderState(value){
  ui('manage-checked').textContent=timeLabel(value.checkedAt)+' 更新';ui('manage-checked').dateTime=value.checkedAt;
  const nodes=ui('manage-nodes');nodes.replaceChildren();
  const symbol='<svg class="node-symbol" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/></svg>';
- function node(label,text,connected,peer=null){const row=el('div','node-signal');row.innerHTML=symbol;const info=el('div','node-info'),state=el('span','node-state');state.append(el('span','status-dot'+(connected?' connected':' failed')),document.createTextNode(text));info.append(el('strong','',label),state);row.append(info);if(peer){const b=button('重连',()=>ask('重新连接 '+peer.label,'该设备的 '+peer.mappings+' 条映射可能短暂断开，其他设备连接保持。','确认重新连接',async()=>{const r=await request('reconnect',{peer:peer.id,confirm:'reconnect_peer',operation:crypto.randomUUID().replaceAll('-','')},true);checks.clear();await refresh();message(r.message)},'global'),'node-reconnect');b.dataset.reconnect='true';b.disabled=busy||pending();b.setAttribute('aria-label','重新连接 '+peer.label);row.append(b)}nodes.append(row)}
+ function node(label,text,connected,peer=null){const row=el('div','node-signal');row.innerHTML=symbol;const info=el('div','node-info'),state=el('span','node-state');state.append(el('span','status-dot'+(connected?' connected':' failed')),document.createTextNode(text));info.append(el('strong','',label),state);row.append(info);if(peer){const logButton=button('日志',()=>openNodeLog(peer.id),'node-reconnect node-log-button');logButton.setAttribute('aria-label','查看 '+peer.label+' 日志');row.append(logButton);const b=button('重连',()=>ask('重新连接 '+peer.label,'该设备的 '+peer.mappings+' 条映射可能短暂断开，其他设备连接保持。','确认重新连接',async()=>{const r=await request('reconnect',{peer:peer.id,confirm:'reconnect_peer',operation:crypto.randomUUID().replaceAll('-','')},true);checks.clear();await refresh();message(r.message)},'global'),'node-reconnect');b.dataset.reconnect='true';b.disabled=busy||pending();b.setAttribute('aria-label','重新连接 '+peer.label);row.append(b)}nodes.append(row)}
  node(localName(),value.agent.available?(value.agent.running?'运行中':'节点已停止')+' · '+value.agent.activeStreams+' 条连接':'管理连接不可用',value.agent.available&&value.agent.running);
  for(const n of value.nodes||[]){const phase=({connected:'已连接',disconnected:'未连接',failed:'连接失败',authenticating:'认证中',punching:'连接中'})[n.phase]||'状态待确认';node(n.label,phase+(n.rttMs!==null?' · '+n.rttMs+' ms':''),n.phase==='connected',n)}
+ updateLogPeers(value.nodes||[]);
  const list=ui('manage-history');list.replaceChildren();
  for(const h of value.history||[]){const li=el('li'),heading=el('div','history-heading'),action=h.action==='restart_agent'?'重启 '+localName()+' 节点':names[h.action]||h.action;heading.append(el('strong','',action),el('span','history-result '+h.state,({complete:'完成',failed:'失败',pending:'待确认',unknown:'待确认'})[h.state]||h.state),el('time','',new Date(h.at).toLocaleString('zh-CN',{hour12:false})));li.append(heading);if(h.subject)li.append(el('div','history-subject',h.subject));li.append(el('div','history-message',h.message));list.append(li)}
  if(!list.childElementCount)list.append(el('li','','暂无操作记录。'));
@@ -1300,7 +1335,7 @@ async function connect(){
   if(!response.ok)throw new Error('bootstrap unavailable');
   let value;try{value=await response.json()}catch{throw new Error('bootstrap response invalid')}
   if(!value?.token)throw new Error('bootstrap token missing');
-  applyHost(value);render();session=value.token;await refresh();message('')
+  applyHost(value);render();session=value.token;await refresh();syncLogPolling();message('')
  }catch{
   session=null;stopMonitor();ui('manage-connect').hidden=false;
   ui('manage-connection').textContent='管理台连接失败 · 导航仍可使用';
@@ -1447,9 +1482,142 @@ window.addEventListener('blur',()=>{if(monitor){stopMonitor();message('实时状
 ui('manage-resolved').onclick=()=>{uncertain=false;refreshedAfterUnknown=false;message('已解除操作暂停。下一次配置保存仍会重新检查两端版本。');updateControls();decorate()};
 ui('manage-restart').onclick=()=>{ui('management-tools').open=false;ask('重启 '+localName()+' 节点','重启 '+localName()+' 会短暂断开全部 '+(snapshot?.navigation.services.filter(s=>s.remote).length||0)+' 条转发，当前有 '+(snapshot?.agent.activeStreams||0)+' 个 TCP 流。管理网页会保持可用。','确认重启节点',async()=>{const result=await request('restart_agent',{confirm:'restart_all',operation:crypto.randomUUID().replaceAll('-','')},true);checks.clear();await refresh();message(result.message)})};
 const originalControls=updateControls;updateControls=function(){originalControls();root.querySelectorAll('[data-reconnect]').forEach(b=>b.disabled=busy||pending())};
-ui('manage-activity-toggle').onclick=()=>{const open=ui('manage-activity').hidden;ui('manage-activity').hidden=!open;ui('manage-activity-toggle').setAttribute('aria-expanded',String(open))};
-function activityTab(key){for(const name of ['history','diagnostics']){const selected=name===key;ui('activity-'+name+'-tab').setAttribute('aria-selected',String(selected));ui('activity-'+name+'-tab').tabIndex=selected?0:-1;ui('activity-'+name+'-panel').hidden=!selected}}
-for(const key of ['history','diagnostics']){ui('activity-'+key+'-tab').onclick=()=>activityTab(key);ui('activity-'+key+'-tab').onkeydown=e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const next=e.key==='Home'?'history':e.key==='End'?'diagnostics':key==='history'?'diagnostics':'history';activityTab(next);ui('activity-'+next+'-tab').focus()}}}
+const activityTabs=['history','diagnostics','logs'];
+const logLevel={info:'信息',warn:'警告',error:'错误'};
+const logPeerNames=new Map();
+let logEntries=[],logEpoch=null,logCursor=0,logPaused=false,logTimer=null,logRequest=null,logGap=false,logError='';
+const logStatus=ui('live-log-status'),logOutput=ui('live-log-output'),logPeer=ui('live-log-peer');
+function updateLogPeers(nodes){
+ if(nodes.length===logPeerNames.size&&nodes.every(node=>logPeerNames.get(node.id)===node.label))return;
+ const selected=logPeer.value;
+ logPeerNames.clear();
+ for(const node of nodes)logPeerNames.set(node.id,node.label);
+ logPeer.replaceChildren(new Option('全部节点',''),...[...logPeerNames].map(([id,label])=>new Option(label,id)));
+ logPeer.value=logPeerNames.has(selected)?selected:'';
+ if(!ui('activity-logs-panel').hidden)renderLogs();
+}
+function logText(entry){
+ const peer=entry.peer?(logPeerNames.get(entry.peer)||entry.peer.slice(0,8)):'本机';
+ const generation=entry.generation==null?'':' · 第 '+entry.generation+' 代';
+ return '  '+(logLevel[entry.level]||entry.level)+'  '+peer+generation+'  '+entry.message;
+}
+function logTime(entry){
+ return new Date(entry.timestampMs+8*60*60*1000).toISOString().slice(0,23).replace('T',' ');
+}
+function visibleLogs(){
+ const query=ui('live-log-search').value.trim().toLowerCase();
+ return logEntries.filter(entry=>(!logPeer.value||entry.peer===logPeer.value)&&(!query||(logTime(entry)+logText(entry)).toLowerCase().includes(query)));
+}
+function renderLogs(jumpToEnd=false){
+ const top=logOutput.scrollTop,follow=jumpToEnd||logOutput.scrollHeight-logOutput.clientHeight-top<24;
+ const fragment=document.createDocumentFragment(),entries=visibleLogs();
+ for(const entry of entries){
+  const row=el('span','live-log-entry'),time=el('time','',logTime(entry));
+  time.dateTime=new Date(entry.timestampMs).toISOString();
+  row.append(time,el('span',entry.level==='error'?'live-log-error':entry.level==='warn'?'live-log-warn':'',logText(entry)));
+  fragment.append(row);
+ }
+ if(!entries.length)fragment.append(document.createTextNode(logEntries.length?'没有匹配的日志。':logEpoch?'暂无节点日志。':''));
+ logOutput.replaceChildren(fragment);
+ logOutput.scrollTop=follow?logOutput.scrollHeight:top;
+ ui('live-log-copy').disabled=!entries.length;
+}
+function showLogStatus(){
+ logStatus.textContent=[logError||(logPaused?'已暂停':!logEpoch?'正在读取日志…':''),logGap?'部分早期日志已超出保留范围。':''].filter(Boolean).join(' ');
+}
+function logsVisible(){return !ui('manage-activity').hidden&&!ui('activity-logs-panel').hidden&&!document.hidden&&document.hasFocus()}
+function stopLogPolling(){clearTimeout(logTimer);logTimer=null;logRequest?.abort();logRequest=null}
+function syncLogPolling(){
+ stopLogPolling();
+ if(logsVisible()&&!logPaused&&session)pollLogs();
+}
+async function pollLogs(){
+ const controller=new AbortController();
+ let more=false;
+ logRequest=controller;
+ showLogStatus();
+ try{
+  const page=await request('logs',logEpoch?{epoch:logEpoch,after:logCursor}:{},false,{signal:controller.signal,timeout:6000});
+  if(controller.signal.aborted)return;
+  const reset=logEpoch!==null&&logEpoch!==page.epoch;
+  if(reset)logEntries=[];
+  logGap=reset||page.gap||logGap;
+  logEpoch=page.epoch;logCursor=page.cursor;logError='';
+  more=page.more===true;
+  if(reset||page.entries.length||!logOutput.textContent){
+   logEntries=logEntries.concat(page.entries).slice(-400);
+   renderLogs(reset);
+  }
+ }catch(error){
+  if(controller.signal.aborted)return;
+  logError='日志读取失败：'+error.message;
+ }finally{
+  if(logRequest===controller){
+   logRequest=null;
+   showLogStatus();
+   if(logsVisible()&&!logPaused&&session)logTimer=setTimeout(pollLogs,more?150:2000);
+  }
+ }
+}
+function setActivityOpen(open){
+ ui('manage-activity').hidden=!open;
+ ui('manage-activity-toggle').setAttribute('aria-expanded',String(open));
+ if(!open)stopLogPolling();
+}
+function openNodeLog(peer){
+ logPeer.value=peer;
+ setActivityOpen(true);
+ activityTab('logs');
+ ui('activity-logs-tab').focus({preventScroll:true});
+}
+ui('manage-activity-toggle').onclick=()=>{
+ const open=ui('manage-activity').hidden;
+ setActivityOpen(open);
+ if(open)syncLogPolling();
+};
+function activityTab(key){
+ for(const name of activityTabs){
+  const selected=name===key;
+  ui('activity-'+name+'-tab').setAttribute('aria-selected',String(selected));
+  ui('activity-'+name+'-tab').tabIndex=selected?0:-1;
+  ui('activity-'+name+'-panel').hidden=!selected;
+ }
+ if(key==='logs'){renderLogs(true);showLogStatus()}
+ syncLogPolling();
+}
+for(const [index,key] of activityTabs.entries()){
+ const tab=ui('activity-'+key+'-tab');
+ tab.onclick=()=>activityTab(key);
+ tab.onkeydown=event=>{
+  const count=activityTabs.length;
+  const next=({ArrowLeft:(index+count-1)%count,ArrowRight:(index+1)%count,Home:0,End:count-1})[event.key];
+  if(next===undefined)return;
+  event.preventDefault();
+  activityTab(activityTabs[next]);
+  ui('activity-'+activityTabs[next]+'-tab').focus();
+ };
+}
+logPeer.onchange=()=>renderLogs(true);
+ui('live-log-search').oninput=()=>renderLogs(true);
+ui('live-log-pause').onclick=()=>{
+ logPaused=!logPaused;
+ ui('live-log-pause').textContent=logPaused?'继续':'暂停';
+ logError='';
+ showLogStatus();
+ syncLogPolling();
+};
+ui('live-log-copy').onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(visibleLogs().map(entry=>logTime(entry)+' UTC+8'+logText(entry)).join('\n'));
+  logStatus.textContent='已复制。';
+ }catch{
+  logStatus.textContent='无法复制，请选择日志后手动复制。';
+ }
+};
+document.addEventListener('visibilitychange',syncLogPolling);
+window.addEventListener('blur',stopLogPolling);
+window.addEventListener('focus',syncLogPolling);
+window.addEventListener('pagehide',stopLogPolling);
 document.addEventListener('click',e=>{for(const menu of document.querySelectorAll('details.popover[open]'))if(!menu.contains(e.target))menu.open=false});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){for(const menu of document.querySelectorAll('details.popover[open]'))menu.open=false;dismissConfirmation()}});
 stopMonitor();perform(connect);

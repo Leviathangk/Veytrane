@@ -940,6 +940,28 @@ impl Manager {
             .await
     }
 
+    pub async fn connection_logs(&self, body: &Value) -> Result<Value> {
+        let (epoch, after) = match (body.get("epoch"), body.get("after")) {
+            (None, None) => (None, 0),
+            (Some(epoch), Some(after)) => {
+                let epoch = epoch
+                    .as_str()
+                    .filter(|s| s.len() == 32 && s.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                match (epoch, after.as_u64()) {
+                    (Some(epoch), Some(after)) => (Some(epoch), after),
+                    _ => return Err(Problem::new("日志游标无效，请重新打开导航页。")),
+                }
+            }
+            _ => return Err(Problem::new("日志游标无效，请重新打开导航页。")),
+        };
+        self.backend_call(
+            json!({"method":"connection_logs","epoch":epoch,"after":after}),
+            false,
+            None,
+        )
+        .await
+    }
+
     async fn backend_call(
         &self,
         command: Value,

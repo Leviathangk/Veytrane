@@ -214,6 +214,9 @@ impl Agent {
                     .list_services(NodeId::from_hex(&peer).map_err(|e| e.to_string())?)
                     .await?
             )),
+            Command::ConnectionLogs { epoch, after } => Ok(json!(
+                crate::transport::live_log::page(&self.epoch, epoch.as_deref(), after)
+            )),
             Command::Connect { peer, password } => {
                 let password = password
                     .map(crate::node::core::remote_auth::SecretPassword::new)
@@ -548,8 +551,9 @@ async fn run_with_recovery(
         crate::instance_lock::InstanceLock::acquire(&paths.lock()).map_err(io::Error::other)?;
     let record = ConfigRecord::load(&paths.config()).map_err(io::Error::other)?;
     let identity = Identity::load(&paths.identity()).map_err(io::Error::other)?;
-    let _identity_lock = crate::identity::acquire_identity_lease(identity.node_id())
-        .map_err(io::Error::other)?;
+    let _identity_lock =
+        crate::identity::acquire_identity_lease(identity.node_id()).map_err(io::Error::other)?;
+    crate::transport::live_log::enable();
     let mut session = record.settings.session().map_err(io::Error::other)?;
     session.tunnel_rules.clear();
     let capabilities = ActiveCapabilities {

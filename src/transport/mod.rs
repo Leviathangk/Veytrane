@@ -4,6 +4,8 @@
 pub mod diagnostic;
 pub mod handshake;
 pub mod identity_wire;
+#[cfg(feature = "node-runtime")]
+pub(crate) mod live_log;
 pub mod quic;
 
 pub use handshake::{HandshakeOutcome, handshake_initiator, handshake_responder};

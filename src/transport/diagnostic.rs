@@ -3,6 +3,7 @@
 //! This sink is deliberately not connected to the general tracing subscriber.
 //! Callers may only emit the explicitly modelled fields below.
 
+use super::live_log::{Level, record};
 use crate::identity::NodeId;
 use crate::nat::punch::PunchToken;
 use sha2::{Digest, Sha256};
@@ -361,6 +362,12 @@ pub fn session_attempt_path(
     local: SocketAddr,
     candidates: &[SocketAddr],
 ) {
+    record(
+        Some(peer),
+        Some(generation),
+        Level::Info,
+        format_args!("信令候选用于路径 #{route} · {local} · {candidates:?}"),
+    );
     if !enabled() {
         return;
     }
@@ -386,6 +393,28 @@ pub fn session_quic(
     local: Option<SocketAddr>,
     remote: Option<SocketAddr>,
 ) {
+    let operation_label = match operation {
+        "dial" => "出站",
+        "accept" => "入站",
+        "relay_wait" => "等待中继",
+        "relay_prepare" => "准备中继",
+        _ => operation,
+    };
+    let (level, phase) = match outcome {
+        "start" => (Level::Info, "开始"),
+        "ready" => (Level::Info, "已就绪"),
+        _ => (Level::Warn, "失败"),
+    };
+    record(
+        Some(peer),
+        Some(generation),
+        level,
+        format_args!(
+            "QUIC {operation_label} · {phase} · 路径 #{route} · 本地 {} · 对端 {}",
+            local.map_or_else(|| "未记录".to_owned(), |addr| addr.to_string()),
+            remote.map_or_else(|| "未记录".to_owned(), |addr| addr.to_string()),
+        ),
+    );
     if !enabled() {
         return;
     }
@@ -412,6 +441,20 @@ pub fn session_winner(
     remote: SocketAddr,
     path_kind: &'static str,
 ) {
+    record(
+        Some(peer),
+        Some(generation),
+        Level::Info,
+        format_args!(
+            "QUIC 选用路径 #{route} · {} · {} → {remote}",
+            if path_kind == "relay" {
+                "中继"
+            } else {
+                "直连"
+            },
+            local.map_or_else(|| "未记录".to_owned(), |addr| addr.to_string()),
+        ),
+    );
     if !enabled() {
         return;
     }
