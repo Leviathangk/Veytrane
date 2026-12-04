@@ -655,7 +655,12 @@ async fn recovery_punch_is_immediate_and_reuses_the_token_each_second() {
             &candidates,
             &token,
             RECOVERY_PUNCH_CONFIG,
-            Some(&progress)
+            Some(&progress),
+            PunchLog {
+                peer: Identity::generate().node_id(),
+                generation: 1,
+                local: path.local_addr,
+            },
         )
     );
     assert_eq!(result.unwrap(), address);

@@ -2692,7 +2692,12 @@ async fn late_probe_registration_receives_reply_at_validated_actual_source() {
                 &candidates,
                 &token,
                 PEER_PUNCH_CONFIG,
-                None
+                None,
+                PunchLog {
+                    peer: Identity::generate().node_id(),
+                    generation: 1,
+                    local: local_addr,
+                },
             ),
             exchange
         );
