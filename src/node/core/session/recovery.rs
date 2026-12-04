@@ -6,6 +6,7 @@ pub(super) const SAMPLE: Duration = Duration::from_secs(5);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 const PATH_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const PATH_IDLE_CHECK: Duration = Duration::from_secs(5);
+pub(super) const RAPID_RECOVERY_ROUNDS: u8 = 3;
 pub(super) const PATH_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,7 +159,8 @@ struct Attempt {
     transport_attempted: bool,
     transport_ok: bool,
     auth_failed: bool,
-    punch_timeout_recovery_used: bool,
+    rapid_recovery_rounds: u8,
+    rapid_recovery_stopped: bool,
     connected_before: bool,
     failures: u32,
     transport_failures: VecDeque<Duration>,
@@ -223,6 +225,12 @@ pub(super) enum RecoveryAction {
     Rotate(NodeId),
 }
 
+pub(super) enum PunchTimeoutAction {
+    Rotate,
+    Exhausted,
+    Ignore,
+}
+
 impl Recovery {
     pub fn event(&mut self, event: &SessionEvent) {
         let SessionEvent::PeerState {
@@ -261,7 +269,8 @@ impl Recovery {
                 a.connected_before = true;
                 a.transport_ok = true;
                 a.auth_failed = false;
-                a.punch_timeout_recovery_used = false;
+                a.rapid_recovery_rounds = 0;
+                a.rapid_recovery_stopped = false;
                 a.failures = 0;
                 a.transport_failures.clear();
             }
@@ -309,18 +318,40 @@ impl Recovery {
             .get(&peer)
             .is_some_and(|attempt| attempt.auth_failed)
     }
-    pub(super) fn claim_first_punch_timeout(&mut self, peer: NodeId, generation: u64) -> bool {
+    pub(super) fn rapid_timeout_available(&self, peer: NodeId) -> bool {
+        self.attempts.get(&peer).is_some_and(|attempt| {
+            !attempt.auth_failed && !attempt.transport_ok && !attempt.rapid_recovery_stopped
+        })
+    }
+    pub(super) fn punch_timeout_action(
+        &mut self,
+        peer: NodeId,
+        generation: u64,
+    ) -> PunchTimeoutAction {
         let Some(attempt) = self.attempts.get_mut(&peer) else {
-            return false;
+            return PunchTimeoutAction::Ignore;
         };
         if attempt.generation != generation
+            || attempt.auth_failed
             || attempt.transport_ok
-            || attempt.punch_timeout_recovery_used
+            || attempt.rapid_recovery_stopped
         {
-            return false;
+            return PunchTimeoutAction::Ignore;
         }
-        attempt.punch_timeout_recovery_used = true;
-        true
+        if attempt.rapid_recovery_rounds < RAPID_RECOVERY_ROUNDS {
+            attempt.rapid_recovery_rounds += 1;
+            PunchTimeoutAction::Rotate
+        } else {
+            attempt.rapid_recovery_stopped = true;
+            attempt.transport_failures.clear();
+            PunchTimeoutAction::Exhausted
+        }
+    }
+    pub(super) fn reset_punch_recovery(&mut self, peer: NodeId) {
+        if let Some(attempt) = self.attempts.get_mut(&peer) {
+            attempt.rapid_recovery_rounds = 0;
+            attempt.rapid_recovery_stopped = false;
+        }
     }
     pub fn poll(&mut self, healthy: bool) -> Option<RecoveryAction> {
         if self.last_tick.elapsed() < SAMPLE {
@@ -371,6 +402,7 @@ impl Recovery {
         let transport_failures = self
             .attempts
             .values()
+            .filter(|attempt| attempt.rapid_recovery_rounds == 0 || attempt.rapid_recovery_stopped)
             .map(|attempt| attempt.transport_failures.len())
             .sum::<usize>();
         // Interface enumeration is topology evidence, not liveness evidence.
@@ -400,7 +432,9 @@ impl Recovery {
                 .attempts
                 .iter()
                 .filter(|(_, attempt)| {
-                    !attempt.auth_failed && attempt.transport_failures.len() >= 3
+                    !attempt.auth_failed
+                        && (attempt.rapid_recovery_rounds == 0 || attempt.rapid_recovery_stopped)
+                        && attempt.transport_failures.len() >= 3
                 })
                 .filter(|(_, attempt)| {
                     !attempt
@@ -459,21 +493,45 @@ mod tests {
     }
 
     #[test]
-    fn early_punch_retry_is_once_per_outage_even_with_new_pairing_tokens() {
+    fn early_punch_retry_caps_port_groups_until_the_peer_recovers() {
         let mut recovery = Recovery::default();
         let peer = crate::identity::Identity::generate().node_id();
-        transport_failure(&mut recovery, peer, 1);
-        assert!(recovery.claim_first_punch_timeout(peer, 1));
-
-        recovery.event(&peer_event(peer, 2, PeerLifecycle::Punching));
-        assert!(!recovery.claim_first_punch_timeout(peer, 1));
-        assert!(!recovery.claim_first_punch_timeout(peer, 2));
-        connected(&mut recovery, peer, 2);
-
-        recovery.event(&peer_event(peer, 3, PeerLifecycle::Negotiating));
-        assert!(!recovery.claim_first_punch_timeout(peer, 3));
+        for generation in 1..=3 {
+            transport_failure(&mut recovery, peer, generation);
+            assert!(matches!(
+                recovery.punch_timeout_action(peer, generation),
+                PunchTimeoutAction::Rotate
+            ));
+        }
+        assert!(recovery.sample(SAMPLE, None, false).is_none());
         transport_failure(&mut recovery, peer, 4);
-        assert!(recovery.claim_first_punch_timeout(peer, 4));
+        assert!(matches!(
+            recovery.punch_timeout_action(peer, 3),
+            PunchTimeoutAction::Ignore
+        ));
+        assert!(matches!(
+            recovery.punch_timeout_action(peer, 4),
+            PunchTimeoutAction::Exhausted
+        ));
+        assert!(recovery.sample(SAMPLE, None, false).is_none());
+
+        recovery.event(&peer_event(peer, 5, PeerLifecycle::Punching));
+        assert!(matches!(
+            recovery.punch_timeout_action(peer, 5),
+            PunchTimeoutAction::Ignore
+        ));
+        connected(&mut recovery, peer, 5);
+
+        recovery.event(&peer_event(peer, 6, PeerLifecycle::Negotiating));
+        assert!(matches!(
+            recovery.punch_timeout_action(peer, 6),
+            PunchTimeoutAction::Ignore
+        ));
+        transport_failure(&mut recovery, peer, 7);
+        assert!(matches!(
+            recovery.punch_timeout_action(peer, 7),
+            PunchTimeoutAction::Rotate
+        ));
     }
     fn connected(r: &mut Recovery, peer: NodeId, generation: u64) {
         r.event(&peer_event(

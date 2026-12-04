@@ -70,6 +70,107 @@ async fn first_punch_timeout_rotates_both_peers_to_reachable_ports() {
 }
 
 #[tokio::test]
+async fn repeated_punch_timeouts_release_losing_ports_and_stop_probing_on_success() {
+    let (signal, server) = start_local_server().await;
+    let a = Identity::generate();
+    let b = Identity::generate();
+    let ((mut networks, public, _, stats, _proxies), blocked) =
+        restricted_nat_harness_with_endpoints(8).await;
+    let mut b_networks = networks.split_off(4);
+    let private = |network: &DesktopNetwork| loopback_address(network.paths[0].local_addr);
+    let a_ports: Vec<_> = networks.iter().map(private).collect();
+    let b_ports: Vec<_> = b_networks.iter().map(private).collect();
+    for network in networks.iter_mut().chain(&mut b_networks) {
+        network.paths[0].local_candidates = vec![Candidate::reflexive(public[&private(network)])];
+        network.local_candidates = network.paths[0].local_candidates.clone();
+    }
+    let mut unused_families = Vec::new();
+    if crate::net::family::ipv6_test_available() {
+        let ipv6 = DesktopNetworkConfig {
+            families: crate::net::NetworkFamilies::Ipv6Only,
+            stun_servers: Vec::new(),
+            include_loopback: true,
+            ..Default::default()
+        };
+        for winner in [&mut networks[3], &mut b_networks[3]] {
+            let mut extra = prepare_desktop_network(&ipv6).await.unwrap();
+            unused_families.push(loopback_address(extra.paths[0].local_addr));
+            winner.paths.append(&mut extra.paths);
+        }
+    }
+    for (a_round, left) in a_ports.iter().enumerate() {
+        for (b_round, right) in b_ports.iter().enumerate() {
+            if (a_round, b_round) != (3, 3) {
+                blocked
+                    .lock()
+                    .unwrap()
+                    .extend([(*left, *right), (*right, *left)]);
+            }
+        }
+    }
+
+    let mut ca = local_config(signal);
+    ca.test_prepared_networks = TestPreparedNetworks::new(networks);
+    let mut cb = local_config(signal);
+    cb.test_prepared_networks = TestPreparedNetworks::new(b_networks);
+    let (ha, mut ea) = spawn(a.clone(), ca).unwrap();
+    let (hb, mut eb) = spawn(b.clone(), cb).unwrap();
+    tokio::join!(wait_signal_online(&mut ea), wait_signal_online(&mut eb));
+    ha.connect_peer(b.node_id()).unwrap();
+
+    let wait_winner = |mut events: mpsc::Receiver<SessionEvent>, target| async move {
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::PeerState { peer, state, .. }
+                if peer == target && state.is_connected())
+            {
+                return events;
+            }
+        }
+        panic!("session ended before both peers reached the third temporary ports");
+    };
+    let (_ea, _eb) = time::timeout(Duration::from_secs(25), async {
+        tokio::join!(wait_winner(ea, b.node_id()), wait_winner(eb, a.node_id()))
+    })
+    .await
+    .expect("both devices must reach their third temporary ports without slow backoff");
+
+    let a_connection = inspect(&ha).await.remove(&b.node_id()).unwrap().1;
+    let b_connection = inspect(&hb).await.remove(&a.node_id()).unwrap().1;
+    assert_eq!(a_connection.remote_address(), public[&b_ports[3]]);
+    assert_eq!(b_connection.remote_address(), public[&a_ports[3]]);
+    for retired in a_ports[1..3]
+        .iter()
+        .chain(&b_ports[1..3])
+        .chain(&unused_families)
+    {
+        assert!(
+            std::net::UdpSocket::bind(retired).is_ok(),
+            "losing temporary port {retired} must have been released"
+        );
+    }
+    assert!(std::net::UdpSocket::bind(a_ports[3]).is_err());
+    assert!(std::net::UdpSocket::bind(b_ports[3]).is_err());
+
+    let punches = || {
+        stats
+            .lock()
+            .unwrap()
+            .values()
+            .map(|stat| stat.punches)
+            .sum::<usize>()
+    };
+    time::sleep(Duration::from_millis(300)).await;
+    let before = punches();
+    time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(punches(), before, "probe bursts must stop once connected");
+    assert!(a_connection.close_reason().is_none());
+    assert!(b_connection.close_reason().is_none());
+    ha.shutdown();
+    hb.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
 async fn port_restricted_stale_primary_recovers_with_republished_socket_and_keeps_tcp() {
     for local_initiates in [true, false] {
         let (signal, server) = start_local_server().await;

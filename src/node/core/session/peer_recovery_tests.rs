@@ -10,6 +10,7 @@ mod republish;
 #[derive(Clone, Debug, Default)]
 struct ProxyStats {
     received: usize,
+    punches: usize,
     forwarded: usize,
     dropped: usize,
     unknown_sources: usize,
@@ -65,6 +66,7 @@ async fn run_restricted_proxy(
             let mut current = stats.lock().unwrap();
             let entry = current.entry(own_public).or_default();
             entry.received += 1;
+            entry.punches += usize::from(crate::nat::punch::is_probe(&buffer[..length]));
             if forward {
                 entry.forwarded += 1;
             } else {
@@ -95,18 +97,22 @@ async fn restricted_nat_harness() -> RestrictedNatHarness {
 }
 
 async fn restricted_nat_harness_with_filter() -> (RestrictedNatHarness, BlockedLinks) {
+    restricted_nat_harness_with_endpoints(4).await
+}
+
+async fn restricted_nat_harness_with_endpoints(
+    endpoint_count: usize,
+) -> (RestrictedNatHarness, BlockedLinks) {
     let config = DesktopNetworkConfig {
         families: crate::net::NetworkFamilies::Ipv4Only,
         stun_servers: Vec::new(),
         include_loopback: true,
         ..Default::default()
     };
-    let networks = vec![
-        prepare_desktop_network(&config).await.unwrap(),
-        prepare_desktop_network(&config).await.unwrap(),
-        prepare_desktop_network(&config).await.unwrap(),
-        prepare_desktop_network(&config).await.unwrap(),
-    ];
+    let mut networks = Vec::with_capacity(endpoint_count);
+    for _ in 0..endpoint_count {
+        networks.push(prepare_desktop_network(&config).await.unwrap());
+    }
     let mut proxies_by_private = HashMap::new();
     let mut proxies = Vec::new();
     for network in &networks {
@@ -924,8 +930,7 @@ async fn expired_pending_lookup_releases_its_private_socket() {
         RecoveryNetwork {
             route: 2,
             network,
-            accept_tasks: JoinSet::new(),
-            keepalives: Vec::new(),
+            tasks: HashMap::new(),
         },
     )]);
     let mut pending = HashSet::from([peer]);
