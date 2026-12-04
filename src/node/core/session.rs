@@ -142,6 +142,10 @@ impl AttemptProgress {
             )
             .is_ok()
     }
+
+    fn is_probing(&self) -> bool {
+        self.state.load(Ordering::Acquire) == ATTEMPT_PROBING
+    }
 }
 
 fn newer_offer_can_supersede(
@@ -1154,6 +1158,7 @@ enum SessionInput {
 #[derive(Clone, Copy, Debug)]
 enum RotationRequest {
     Maintenance(u64),
+    PunchTimeout(u64),
     PathLoss(u64),
 }
 
@@ -1624,7 +1629,7 @@ async fn run_session<B>(
     let mut current_network_id = 1u64;
     let mut next_network_id = 2u64;
     let mut recovery_networks: HashMap<NodeId, RecoveryNetwork> = HashMap::new();
-    let mut rotation_preparing: Option<(NodeId, u64)> = None;
+    let mut rotation_preparing = HashMap::<NodeId, u64>::new();
     let mut rotation_request = 0u64;
     let recovery_preparations = Arc::new(Semaphore::new(MAX_PENDING_PEERS));
     let mut fast_recoveries = HashMap::<NodeId, (u64, time::Instant)>::new();
@@ -1708,6 +1713,8 @@ async fn run_session<B>(
     let mut connect_task: Option<tokio::task::AbortHandle> = None;
     let mut reconnect_sleep: Option<Pin<Box<Sleep>>> = None;
     let mut reconnect_attempt = 0u32;
+    // A fresh pairing token must not restart a peer's first punch window.
+    let mut punch_timeouts: HashMap<NodeId, time::Instant> = HashMap::new();
     let mut session_shutdown = false;
     let mut maintenance = time::interval(Duration::from_secs(1));
     #[cfg(all(test, feature = "node"))]
@@ -1755,7 +1762,8 @@ async fn run_session<B>(
             Signal(Result<SignalMessage>),
             Input(Option<SessionInput>),
             Retry,
-            Rotate(NodeId),
+            PunchTimeout(NodeId),
+            Rotate { peer: NodeId, first_round: bool },
             ReconnectProbe(NodeId, usize, bool),
             Maintenance,
             Discovery(std::result::Result<mdns_sd::ServiceEvent, String>),
@@ -1774,6 +1782,19 @@ async fn run_session<B>(
             }
             _ = events.sender.closed() => Wake::EventsClosed,
             _ = maintenance.tick() => Wake::Maintenance,
+            peer = async {
+                let next = punch_timeouts
+                    .iter()
+                    .min_by_key(|(_, deadline)| **deadline)
+                    .map(|(peer, deadline)| (*peer, *deadline));
+                match next {
+                    Some((peer, deadline)) => {
+                        time::sleep_until(deadline).await;
+                        peer
+                    }
+                    None => std::future::pending::<NodeId>().await,
+                }
+            } => Wake::PunchTimeout(peer),
             (peer, index, ready) = std::future::poll_fn(|cx| poll_reconnect_probes(&mut reconnect_probes, cx)) => Wake::ReconnectProbe(peer, index, ready),
             _ = async {
                 match queue_changes.as_mut() {
@@ -1866,7 +1887,10 @@ async fn run_session<B>(
                 recovery::RecoveryAction::Refresh(reason) => {
                     Wake::Command(Some(SessionCommand::RefreshNetwork(reason)))
                 }
-                recovery::RecoveryAction::Rotate(peer) => Wake::Rotate(peer),
+                recovery::RecoveryAction::Rotate(peer) => Wake::Rotate {
+                    peer,
+                    first_round: false,
+                },
             })
         } else {
             wake
@@ -1883,12 +1907,44 @@ async fn run_session<B>(
             })),
             wake => wake,
         };
-        if let (Some((peer, _)), Wake::Command(Some(command))) = (rotation_preparing, &wake)
-            && recovery_preparation_invalidated(command, peer)
-        {
-            rotation_preparing = None;
-        }
+        let wake = match wake {
+            Wake::PunchTimeout(peer) => {
+                punch_timeouts.remove(&peer);
+                if let Some(generation) = peers.generation(peer)
+                    && peers.state(peer).is_some_and(|state| {
+                        matches!(
+                            state,
+                            PeerLifecycle::PeerPending
+                                | PeerLifecycle::Punching
+                                | PeerLifecycle::Authenticating
+                                | PeerLifecycle::Failed(_)
+                        )
+                    })
+                    && !fast_recoveries.contains_key(&peer)
+                    && !recovery_networks.contains_key(&peer)
+                    && !rotation_preparing.contains_key(&peer)
+                    && peer_attempts
+                        .get(&peer)
+                        .is_none_or(|attempt| attempt.progress.is_probing())
+                    && events
+                        .recovery
+                        .lock()
+                        .unwrap()
+                        .claim_first_punch_timeout(peer, generation)
+                {
+                    Wake::Rotate {
+                        peer,
+                        first_round: true,
+                    }
+                } else {
+                    Wake::PunchTimeout(peer)
+                }
+            }
+            wake => wake,
+        };
         if let Wake::Command(Some(command)) = &wake {
+            punch_timeouts.retain(|peer, _| !recovery_preparation_invalidated(command, *peer));
+            rotation_preparing.retain(|peer, _| !recovery_preparation_invalidated(command, *peer));
             fast_recoveries.retain(|peer, _| !recovery_preparation_invalidated(command, *peer));
             recovery_timings.retain(|peer, _| !recovery_preparation_invalidated(command, *peer));
         }
@@ -3005,8 +3061,11 @@ async fn run_session<B>(
                     }
                 }
             }
-            Wake::Rotate(peer) => {
-                if rotation_preparing.is_some() {
+            Wake::Rotate { peer, first_round } => {
+                if rotation_preparing.contains_key(&peer)
+                    || (!first_round && !rotation_preparing.is_empty())
+                    || rotation_preparing.len() >= max_peers
+                {
                     let _ = events
                         .send(SessionEvent::Diagnostic(
                             "已有候选轮换正在进行，本设备继续使用现有退避".into(),
@@ -3035,7 +3094,12 @@ async fn run_session<B>(
                 };
                 rotation_request = rotation_request.wrapping_add(1);
                 let request = rotation_request;
-                rotation_preparing = Some((peer, request));
+                rotation_preparing.insert(peer, request);
+                let rotation_reason = if first_round {
+                    RotationRequest::PunchTimeout(request)
+                } else {
+                    RotationRequest::Maintenance(request)
+                };
                 let rotation_inputs = input_tx.clone();
                 #[cfg(test)]
                 let test_network = config.test_prepared_networks.take();
@@ -3045,7 +3109,14 @@ async fn run_session<B>(
                     Some(peer),
                     None,
                     LogLevel::Warn,
-                    format_args!("连续路径失败，准备独立恢复端点"),
+                    format_args!(
+                        "{}，准备独立恢复端点",
+                        if first_round {
+                            "首轮打洞超时"
+                        } else {
+                            "连续路径失败"
+                        }
+                    ),
                 );
                 session_tasks.spawn(async move {
                     let result = match test_network {
@@ -3055,7 +3126,7 @@ async fn run_session<B>(
                     let _ = rotation_inputs
                         .send(SessionInput::RotationPrepared {
                             peer,
-                            request: RotationRequest::Maintenance(request),
+                            request: rotation_reason,
                             result,
                         })
                         .await;
@@ -3066,20 +3137,27 @@ async fn run_session<B>(
                         peer.short()
                     )))
                     .await;
-                warn!(peer = %peer.short(), "peer transport recovery triggered; preparing a private recovery endpoint");
+                warn!(peer = %peer.short(), first_round, "peer transport recovery triggered; preparing a private recovery endpoint");
             }
             Wake::Input(Some(SessionInput::RotationPrepared {
                 peer,
                 request,
                 result,
             })) => {
-                let (valid_request, started) = match request {
-                    RotationRequest::Maintenance(request) => {
-                        let valid = rotation_preparing == Some((peer, request));
+                let (valid_request, started, replaces_inflight) = match request {
+                    RotationRequest::Maintenance(id) | RotationRequest::PunchTimeout(id) => {
+                        let first_round = matches!(request, RotationRequest::PunchTimeout(_));
+                        let valid = rotation_preparing.get(&peer) == Some(&id);
                         if valid {
-                            rotation_preparing = None;
+                            rotation_preparing.remove(&peer);
                         }
-                        (valid && !fast_recoveries.contains_key(&peer), None)
+                        (
+                            valid
+                                && !fast_recoveries.contains_key(&peer)
+                                && (!first_round || !recovery_networks.contains_key(&peer)),
+                            None,
+                            first_round,
+                        )
                     }
                     RotationRequest::PathLoss(generation) => {
                         let started = fast_recoveries
@@ -3089,7 +3167,7 @@ async fn run_session<B>(
                         if started.is_some() {
                             fast_recoveries.remove(&peer);
                         }
-                        (started.is_some(), started)
+                        (started.is_some(), started, true)
                     }
                 };
                 if !valid_request {
@@ -3099,7 +3177,7 @@ async fn run_session<B>(
                     continue;
                 }
                 let prepared = match result {
-                    Ok(prepared) if started.is_some() && prepared.local_candidates.is_empty() => {
+                    Ok(prepared) if replaces_inflight && prepared.local_candidates.is_empty() => {
                         prepared.close();
                         warn!(peer = %peer.short(), "恢复 UDP socket 没有可公布的候选");
                         continue;
@@ -3133,7 +3211,7 @@ async fn run_session<B>(
                     warn!(peer = %peer.short(), "peer recovery deferred at network resource limit");
                     continue;
                 }
-                if started.is_some()
+                if replaces_inflight
                     && let Some(attempt) = peer_attempts.get(&peer)
                     && !attempt.progress.try_retire_stalled_path()
                 {
@@ -3144,7 +3222,7 @@ async fn run_session<B>(
                 // The primary registration and every other peer retain their candidates,
                 // endpoints, authorization publishers and business streams.
                 if let Some(task) = peer_attempts.remove(&peer) {
-                    if started.is_some() {
+                    if replaces_inflight {
                         task.cancel_and_wait().await;
                     } else {
                         task.abort();
@@ -3242,7 +3320,6 @@ async fn run_session<B>(
                 for (_, recovery) in recovery_networks.drain() {
                     recovery.shutdown().await;
                 }
-                rotation_preparing = None;
                 // Retire every producer before replacing the input channel: callbacks from
                 // old sockets/handshakes must never authenticate into the refreshed network.
                 signal_generation = signal_generation.wrapping_add(1);
@@ -3946,6 +4023,11 @@ async fn run_session<B>(
                         reconnect_probes.remove(&node_id);
                     }
                     reconnect_probes.remove(&node_id);
+                    let punch = if fast_recoveries.contains_key(&node_id) {
+                        RECOVERY_PUNCH_CONFIG
+                    } else {
+                        PEER_PUNCH_CONFIG
+                    };
                     if let Some(attempt) = start_peer_attempt(
                         node_id,
                         candidates,
@@ -3961,11 +4043,7 @@ async fn run_session<B>(
                         &semaphore,
                         &mut peers,
                         &mut pending_inbound,
-                        if fast_recoveries.contains_key(&node_id) {
-                            RECOVERY_PUNCH_CONFIG
-                        } else {
-                            PEER_PUNCH_CONFIG
-                        },
+                        punch,
                         auth_context.clone(),
                         remote_verifier.clone(),
                         AttemptOptions {
@@ -3985,6 +4063,13 @@ async fn run_session<B>(
                     .await
                     {
                         let generation = attempt.generation;
+                        if attempt_route == current_network_id
+                            && !fast_recoveries.contains_key(&node_id)
+                        {
+                            punch_timeouts.entry(node_id).or_insert_with(|| {
+                                time::Instant::now() + punch.interval * punch.attempts
+                            });
+                        }
                         peer_attempts.insert(node_id, attempt);
                         peer_candidates.insert(node_id, (generation, canonical));
                         attempt_routes.insert((node_id, generation), attempt_route);
@@ -4292,6 +4377,7 @@ async fn run_session<B>(
                     connection.close(0u32.into(), b"connection network generation retired");
                     continue;
                 };
+                punch_timeouts.remove(&peer);
                 let connection_remote = connection.remote_address();
                 let connection_family = AddressFamily::of(connection_remote);
                 let connection_local = connection_network
@@ -4946,6 +5032,11 @@ async fn run_session<B>(
                     emit_peer_state(&events, peer, generation, PeerLifecycle::Disconnected).await;
                 }
                 let canonical = canonical_candidates(&candidates);
+                let punch = if fast_recoveries.contains_key(&peer) {
+                    RECOVERY_PUNCH_CONFIG
+                } else {
+                    PEER_PUNCH_CONFIG
+                };
                 if let Some(attempt) = start_peer_attempt(
                     peer,
                     candidates,
@@ -4960,11 +5051,7 @@ async fn run_session<B>(
                     &semaphore,
                     &mut peers,
                     &mut pending_inbound,
-                    if fast_recoveries.contains_key(&peer) {
-                        RECOVERY_PUNCH_CONFIG
-                    } else {
-                        PEER_PUNCH_CONFIG
-                    },
+                    punch,
                     auth_context.clone(),
                     remote_verifier.clone(),
                     AttemptOptions {
@@ -4984,12 +5071,17 @@ async fn run_session<B>(
                 .await
                 {
                     let generation = attempt.generation;
+                    if network_id == current_network_id && !fast_recoveries.contains_key(&peer) {
+                        punch_timeouts.entry(peer).or_insert_with(|| {
+                            time::Instant::now() + punch.interval * punch.attempts
+                        });
+                    }
                     peer_attempts.insert(peer, attempt);
                     peer_candidates.insert(peer, (generation, canonical));
                     attempt_routes.insert((peer, generation), network_id);
                 }
             }
-            Wake::QueueChanged => {}
+            Wake::PunchTimeout(_) | Wake::QueueChanged => {}
             Wake::Maintenance => {
                 recovery_timings.retain(|peer, _| peers.generation(*peer).is_some());
                 // Subscriptions are the actual active Agent-owned mappings, including

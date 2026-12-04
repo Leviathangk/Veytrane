@@ -158,6 +158,7 @@ struct Attempt {
     transport_attempted: bool,
     transport_ok: bool,
     auth_failed: bool,
+    punch_timeout_recovery_used: bool,
     connected_before: bool,
     failures: u32,
     transport_failures: VecDeque<Duration>,
@@ -260,6 +261,7 @@ impl Recovery {
                 a.connected_before = true;
                 a.transport_ok = true;
                 a.auth_failed = false;
+                a.punch_timeout_recovery_used = false;
                 a.failures = 0;
                 a.transport_failures.clear();
             }
@@ -306,6 +308,19 @@ impl Recovery {
         self.attempts
             .get(&peer)
             .is_some_and(|attempt| attempt.auth_failed)
+    }
+    pub(super) fn claim_first_punch_timeout(&mut self, peer: NodeId, generation: u64) -> bool {
+        let Some(attempt) = self.attempts.get_mut(&peer) else {
+            return false;
+        };
+        if attempt.generation != generation
+            || attempt.transport_ok
+            || attempt.punch_timeout_recovery_used
+        {
+            return false;
+        }
+        attempt.punch_timeout_recovery_used = true;
+        true
     }
     pub fn poll(&mut self, healthy: bool) -> Option<RecoveryAction> {
         if self.last_tick.elapsed() < SAMPLE {
@@ -441,6 +456,24 @@ mod tests {
             generation,
             PeerLifecycle::Failed("no authenticated path".into()),
         ));
+    }
+
+    #[test]
+    fn early_punch_retry_is_once_per_outage_even_with_new_pairing_tokens() {
+        let mut recovery = Recovery::default();
+        let peer = crate::identity::Identity::generate().node_id();
+        transport_failure(&mut recovery, peer, 1);
+        assert!(recovery.claim_first_punch_timeout(peer, 1));
+
+        recovery.event(&peer_event(peer, 2, PeerLifecycle::Punching));
+        assert!(!recovery.claim_first_punch_timeout(peer, 1));
+        assert!(!recovery.claim_first_punch_timeout(peer, 2));
+        connected(&mut recovery, peer, 2);
+
+        recovery.event(&peer_event(peer, 3, PeerLifecycle::Negotiating));
+        assert!(!recovery.claim_first_punch_timeout(peer, 3));
+        transport_failure(&mut recovery, peer, 4);
+        assert!(recovery.claim_first_punch_timeout(peer, 4));
     }
     fn connected(r: &mut Recovery, peer: NodeId, generation: u64) {
         r.event(&peer_event(

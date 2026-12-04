@@ -1,6 +1,75 @@
 use super::*;
 
 #[tokio::test]
+async fn first_punch_timeout_rotates_both_peers_to_reachable_ports() {
+    let (signal, server) = start_local_server().await;
+    let a = Identity::generate();
+    let b = Identity::generate();
+    let ((networks, public, _, _, _proxies), blocked) = restricted_nat_harness_with_filter().await;
+    let [mut a_primary, mut a_recovery, mut b_primary, mut b_recovery]: [DesktopNetwork; 4] =
+        networks.try_into().ok().unwrap();
+    let a_old = loopback_address(a_primary.paths[0].local_addr);
+    let a_new = loopback_address(a_recovery.paths[0].local_addr);
+    let b_old = loopback_address(b_primary.paths[0].local_addr);
+    let b_new = loopback_address(b_recovery.paths[0].local_addr);
+    for network in [
+        &mut a_primary,
+        &mut a_recovery,
+        &mut b_primary,
+        &mut b_recovery,
+    ] {
+        let advertised = public[&loopback_address(network.paths[0].local_addr)];
+        network.paths[0].local_candidates = vec![Candidate::reflexive(advertised)];
+        network.local_candidates = network.paths[0].local_candidates.clone();
+    }
+    // Refreshing only one side is insufficient. Retain both original sockets
+    // but drop every path that still relies on either old port.
+    for (left, right) in [(a_old, b_old), (a_old, b_new), (a_new, b_old)] {
+        blocked
+            .lock()
+            .unwrap()
+            .extend([(left, right), (right, left)]);
+    }
+    let mut ca = local_config(signal);
+    ca.test_prepared_networks = TestPreparedNetworks::new([a_primary, a_recovery]);
+    let mut cb = local_config(signal);
+    cb.test_prepared_networks = TestPreparedNetworks::new([b_primary, b_recovery]);
+
+    let (ha, mut ea) = spawn(a.clone(), ca).unwrap();
+    let (hb, mut eb) = spawn(b.clone(), cb).unwrap();
+    tokio::join!(wait_signal_online(&mut ea), wait_signal_online(&mut eb));
+    ha.connect_peer(b.node_id()).unwrap();
+
+    let connected_on = |events: mpsc::Receiver<SessionEvent>, target| async move {
+        let mut events = events;
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::PeerState { peer, state, .. }
+                if peer == target && state.is_connected())
+            {
+                return events;
+            }
+        }
+        panic!("session ended before the fresh UDP path authenticated");
+    };
+    let (_ea, _eb) = time::timeout(Duration::from_secs(10), async {
+        tokio::join!(connected_on(ea, b.node_id()), connected_on(eb, a.node_id()))
+    })
+    .await
+    .expect("both peers must refresh their ports before another six-second punch round");
+    assert_eq!(
+        inspect(&ha).await[&b.node_id()].1.remote_address(),
+        public[&b_new]
+    );
+    assert_eq!(
+        inspect(&hb).await[&a.node_id()].1.remote_address(),
+        public[&a_new]
+    );
+    ha.shutdown();
+    hb.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
 async fn port_restricted_stale_primary_recovers_with_republished_socket_and_keeps_tcp() {
     for local_initiates in [true, false] {
         let (signal, server) = start_local_server().await;
